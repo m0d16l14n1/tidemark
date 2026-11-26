@@ -1,0 +1,8 @@
+[Unit]
+Description=tidemark: save the battery charge limit and share it with macOS
+Documentation=https://github.com/m0d16l14n1/tidemark
+After=tidemark.service
+
+[Service]
+Type=oneshot
+ExecStart=@BINDIR@/tidemark save

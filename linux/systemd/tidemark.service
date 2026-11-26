@@ -1,0 +1,15 @@
+[Unit]
+Description=tidemark: apply the battery charge limit shared with macOS
+Documentation=https://github.com/m0d16l14n1/tidemark
+After=local-fs.target systemd-udevd.service
+# Stopped before the ESP is unmounted at shutdown (After=local-fs.target), so the last change still reaches it.
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=@BINDIR@/tidemark boot
+ExecStop=@BINDIR@/tidemark save
+TimeoutStartSec=90
+
+[Install]
+WantedBy=multi-user.target

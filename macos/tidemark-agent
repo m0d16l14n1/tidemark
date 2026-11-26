@@ -1,0 +1,74 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-or-later
+# tidemark agent for macOS: keeps the battery charge limit the same in macOS and Linux. Runs as your user
+# (LaunchAgent org.tidemark.agent: at login and every 2 minutes); the ESP itself is reached through the root
+# LaunchDaemon org.tidemark.esp (tidemark-esp), because on macOS 27 a user account cannot mount the internal ESP.
+#
+# Shared record on the ESP:  aurora/charge-limit.txt   limit=<10-100, 100 = off>  by=<linux|macos>  at=<unix time>
+#   once per macOS boot   a by=linux record newer than the last one seen -> macOS's limit is set to it
+#                         (macOS takes 80, 85, 90, 95 or 100 without root: lower becomes 80, others round up to 5 %)
+#   every 2 minutes       macOS's limit changed (System Settings) -> sent to the ESP as by=macos
+#
+#   tidemark-agent [auto|login|tick|status]
+# Log: ~/Library/Logs/tidemark.log   State: ~/Library/Application Support/tidemark/
+set -u
+MODE=${1:-tick}
+HERE=$(cd "$(dirname "$0")" && pwd)
+MCL=${TIDEMARK_MCL:-$HERE/tidemark-mcl}
+ST="$HOME/Library/Application Support/tidemark"; STATE="$ST/state"; LOG="$HOME/Library/Logs/tidemark.log"
+MIR=${TIDEMARK_MIRROR_DIR:-/Library/Application Support/tidemark/esp}; OUTBOX=${TIDEMARK_OUTBOX:-$ST/outbox.txt}
+mkdir -p "$ST" "$(dirname "$LOG")"
+log() { echo "$(date '+%F %T') $*" >> "$LOG"; [ -t 1 ] && echo "$*"; }
+kv() { sed -n "s/^$1=//p" "$2" 2>/dev/null | head -1; }
+
+cur=$("$MCL" get 2>>"$LOG" | sed -n 's/^limit=\([0-9]*\) .*/\1/p')
+[ -n "$cur" ] || { log "!! cannot read macOS's charge limit ($MCL)"; exit 1; }
+seen=$(kv limit "$STATE"); seen_at=$(kv at "$STATE"); seen_at=${seen_at:-0}
+
+send() {  # $1 = record text -> outbox (atomic: the root helper never sees half a file)
+  printf '%s\n' "$1" > "$OUTBOX.tmp" && mv -f "$OUTBOX.tmp" "$OUTBOX"
+}
+publish() { send "$(printf 'limit=%s\nby=macos\nat=%s\n' "$cur" "$(date +%s)")"; }
+
+login() {
+  bt=$1
+  # The helper's pull must be from this boot, else the mirror may hold an older Linux record.
+  pa=$(cat "$MIR/pulled-at" 2>/dev/null || echo 0)
+  [ "$pa" -ge "$bt" ] || { log "waiting for this boot's copy of the ESP record (org.tidemark.esp)"; return 1; }
+  F="$MIR/charge-limit.txt"; fl=$(kv limit "$F"); fb=$(kv by "$F"); fa=$(kv at "$F"); fa=${fa:-0}
+  # First run (no state yet): macOS's current value is published, never replaced.
+  if [ -n "$seen" ] && [ "$fb" = linux ] && [ -n "$fl" ] && [ "$fa" -gt "$seen_at" ] && [ "$fl" != "$cur" ]; then
+    want=$fl; [ "$want" -lt 80 ] && { log "Linux set $fl %; macOS without root accepts 80-100: using 80"; want=80; }
+    [ "$want" -lt 100 ] && { want=$(( (want + 4) / 5 * 5 )); [ "$want" -gt 95 ] && want=95; }
+    if "$MCL" set "$want" >>"$LOG" 2>&1; then
+      log "applied Linux's limit $fl % (set $(date -r "$fa" '+%F %T')) -> macOS $want %"; cur=$want
+      # The record stays Linux's; applied_macos tells Linux that macOS now runs its own rounded copy of it.
+      send "$(grep -v '^applied_macos=' "$F"; echo "applied_macos=$want")"
+      printf 'limit=%s\nat=%s\n' "$cur" "$fa" > "$STATE"; return 0
+    fi
+    log "!! could not set macOS's limit to $want"; return 1
+  fi
+  if [ "$fl" != "$cur" ]; then  # macOS's limit differs from the record: macOS changed it last
+    publish && log "macOS limit $cur % -> ESP (was ${fl:-none} by ${fb:-nobody})"
+  fi
+  printf 'limit=%s\nat=%s\n' "$cur" "$(date +%s)" > "$STATE"
+}
+
+# auto (what the LaunchAgent runs): login once per macOS boot, tick otherwise
+bt=${TIDEMARK_BOOTTIME:-$(sysctl -n kern.boottime | sed 's/^{ sec = \([0-9]*\),.*/\1/')}
+if [ "$MODE" = auto ]; then
+  if [ "$(cat "$ST/boot" 2>/dev/null)" != "$bt" ]; then MODE=login; else MODE=tick; fi
+fi
+case "$MODE" in
+  login) login "$bt" && echo "$bt" > "$ST/boot" ;;   # not done until it ran on this boot's mirror
+  tick)
+    [ "$cur" = "$seen" ] && exit 0
+    publish && { log "macOS limit changed ${seen:-?} -> $cur %: sent to the ESP"; printf 'limit=%s\nat=%s\n' "$cur" "$(date +%s)" > "$STATE"; } ;;
+  status)
+    echo "macOS:       $("$MCL" get)"
+    echo "last synced: $(tr '\n' ' ' 2>/dev/null < "$STATE" || echo never)"
+    echo "ESP record:  $(tr '\n' ' ' < "$MIR/charge-limit.txt" 2>/dev/null || echo none) (copy taken $(date -r "$(cat "$MIR/pulled-at" 2>/dev/null || echo 0)" '+%F %T'))"
+    [ -e "$OUTBOX" ] && echo "outbox (not yet written to the ESP): $(tr '\n' ' ' < "$OUTBOX")"
+    echo "-- agent log"; tail -5 "$LOG" 2>/dev/null; echo "-- root helper log"; tail -3 /Library/Logs/tidemark-esp.log 2>/dev/null ;;
+  *) sed -n '3,15p' "$0" | sed 's/^# \{0,1\}//'; exit 2 ;;
+esac

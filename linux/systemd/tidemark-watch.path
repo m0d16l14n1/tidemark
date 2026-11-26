@@ -1,0 +1,11 @@
+[Unit]
+Description=tidemark: watch the battery charge limit for changes
+Documentation=https://github.com/m0d16l14n1/tidemark
+
+[Path]
+# Any write (tidemark, KDE's "Charge Limit", echo > sysfs) starts tidemark-save.service.
+PathChanged=/sys/class/power_supply/@BATTERY@/charge_control_end_threshold
+Unit=tidemark-save.service
+
+[Install]
+WantedBy=multi-user.target

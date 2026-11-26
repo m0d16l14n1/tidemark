@@ -1,0 +1,198 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-or-later
+# tidemark: one battery charge limit for macOS and Linux on Apple silicon Macs.
+#
+# The kernel's macsmc-power driver exposes the SMC charge limit as
+# /sys/class/power_supply/<battery>/charge_control_end_threshold. macOS drives the same SMC setting. Each OS
+# re-applies its own saved value at boot, so tidemark keeps a small shared record on the EFI system partition (ESP)
+# that both systems can reach:
+#   <ESP>/aurora/charge-limit.txt   limit=<10-100, 100 = no limit>  by=<linux|macos>  at=<unix time>  [applied_macos=N]
+#
+# Usage (status needs no root; everything that changes something does):
+#   tidemark                    status: battery, limit, saved value, shared record
+#   tidemark set 80             stop charging at 80 % (charging resumes at 75 %); also saved and shared with macOS
+#   tidemark off                no limit (charge to 100 %), shared with macOS too
+#   tidemark hold | auto        pause charging now and keep the current level | normal charging again (limit kept)
+#   tidemark test               check that the firmware really stops charging at the limit (on AC, while charging)
+#   tidemark esp                which ESP is used, and the partition UUID the macOS installer needs
+#   tidemark boot | save        what the systemd units run (apply the right limit at boot | save + share a change)
+#   tidemark version
+set -u
+VERSION=1.0.0
+SYS=${TIDEMARK_SYSFS:-/sys}
+DT=${TIDEMARK_DT:-/proc/device-tree}
+STATE=${TIDEMARK_STATE:-/var/lib/tidemark}
+RUN=${TIDEMARK_RUN:-/run/tidemark}
+CONF=${TIDEMARK_CONF:-/etc/tidemark.conf}
+REC=aurora/charge-limit.txt          # path inside the ESP; the format is shared with Aurora's initramfs and macOS agent
+
+say() { echo "tidemark: $*"; }
+die() { echo "tidemark: $*" >&2; exit 1; }
+kv() { sed -n "s/^$1=//p" "$2" 2>/dev/null | head -1; }
+conf() { kv "$1" "$CONF"; }
+need_root() { [ "$(id -u)" = 0 ] || [ -n "${TIDEMARK_SYSFS:-}" ] || die "this needs root: run it with sudo"; }
+valid() { case "$1" in ''|*[!0-9]*) return 1 ;; esac; [ "$1" -ge 10 ] && [ "$1" -le 100 ]; }
+
+# The battery: the first power supply of type Battery that has a charge limit (macsmc-battery on Apple silicon).
+B=""
+find_battery() {
+  for p in "$SYS"/class/power_supply/*; do
+    [ "$(cat "$p/type" 2>/dev/null)" = Battery ] && [ -e "$p/charge_control_end_threshold" ] && { B=$p; return 0; }
+  done
+  return 1
+}
+AC=""
+for p in "$SYS"/class/power_supply/*; do [ "$(cat "$p/type" 2>/dev/null)" = Mains ] && { AC=$p; break; }; done
+r() { cat "$B/$1" 2>/dev/null || echo "-"; }
+
+# ---------------------------------------------------------------------------------------------------------------- ESP
+# Which ESP: ESP= in /etc/tidemark.conf, else the one this system booted from (m1n1 puts its partition UUID in the
+# device tree as chosen/asahi,efi-system-partition), else the vfat mounted at /boot/efi, /efi or /boot.
+# An ESP that is not mounted is mounted under /run/tidemark/esp for the moment it is needed.
+ESP=""; ESP_TMP=""
+esp_uuid() { tr -d '\0' < "$DT/chosen/asahi,efi-system-partition" 2>/dev/null | tr 'A-F' 'a-f'; }
+esp_find() {
+  [ -n "$ESP" ] && return 0
+  e=${TIDEMARK_ESP:-$(conf ESP)}
+  if [ -n "$e" ]; then [ -d "$e" ] && { ESP=$e; return 0; }; say "ESP=$e (from $CONF) is not a directory"; return 1; fi
+  u=$(esp_uuid)
+  if [ -n "$u" ]; then
+    m=$(findmnt -rn -o TARGET -S "PARTUUID=$u" 2>/dev/null | head -1)
+    if [ -z "$m" ] && [ -b "/dev/disk/by-partuuid/$u" ] && [ "$(id -u)" = 0 ]; then
+      mkdir -p "$RUN/esp" && mount -t vfat -o rw,nosuid,nodev,noexec,umask=0077 "/dev/disk/by-partuuid/$u" "$RUN/esp" 2>/dev/null &&
+        { m=$RUN/esp; ESP_TMP=$m; }
+    fi
+    [ -n "$m" ] && { ESP=$m; return 0; }
+  fi
+  for d in /boot/efi /efi /boot; do
+    [ "$(findmnt -n -o FSTYPE --mountpoint "$d" 2>/dev/null)" = vfat ] && { ESP=$d; return 0; }
+  done
+  return 1
+}
+esp_done() { [ -n "$ESP_TMP" ] && { sync; umount "$ESP_TMP" 2>/dev/null; ESP_TMP=""; ESP=""; }; return 0; }
+trap 'esp_done' EXIT
+
+# ------------------------------------------------------------------------------------------------------ saved value
+store() {  # $1 = limit -> /var/lib/tidemark/limit (Linux's own value for the next boot)
+  mkdir -p "$STATE" && printf 'limit=%s\nat=%s\n' "$1" "$(date +%s)" > "$STATE/.limit.tmp" && mv -f "$STATE/.limit.tmp" "$STATE/limit"
+}
+
+# Share Linux's value through the ESP record. $1 = limit, $2 = 1 when the user asked for it (tidemark set/off).
+# Never while `tidemark test` runs, and never a first record that says "no limit" unless the user asked for it:
+# Linux's default (100) must not switch off a limit set in macOS.
+publish() {
+  [ -f "$RUN/test.active" ] && return 0
+  esp_find || { say "no ESP found: the limit is saved on Linux only (set ESP= in $CONF)"; return 0; }
+  F=$ESP/$REC
+  [ "$(kv limit "$F")" = "$1" ] && return 0
+  [ "$1" = 100 ] && [ ! -f "$F" ] && [ "${2:-0}" != 1 ] && return 0
+  mkdir -p "$ESP/aurora" && printf 'limit=%s\nby=linux\nat=%s\n' "$1" "$(date +%s)" > "$F.tmp" && mv -f "$F.tmp" "$F" && sync &&
+    say "shared with macOS: limit $1 % ($F)" || say "could not write $F"
+}
+
+apply() {  # $1 = limit -> sysfs, read back
+  [ "$(r charge_control_end_threshold)" = "$1" ] && return 0
+  echo "$1" > "$B/charge_control_end_threshold" 2>/dev/null || { say "the driver refused $1 %"; return 1; }
+  got=$(r charge_control_end_threshold); [ "$got" = "$1" ] || { say "wrote $1 %, the driver reports $got %"; return 1; }
+}
+
+# ---------------------------------------------------------------------------------------------------------- commands
+status() {
+  find_battery || { echo "No battery with a charge limit (charge_control_end_threshold) was found."; exit 1; }
+  lim=$(r charge_control_end_threshold); st=$(r charge_control_start_threshold)
+  echo "Battery    ${B##*/}: $(r capacity) %, $(r status)$( [ -n "$AC" ] && [ "$(cat "$AC/online" 2>/dev/null)" = 1 ] && echo ', on AC')"
+  if [ "$lim" = 100 ]; then echo "Limit      none (charges to 100 %)"
+  else echo "Limit      stop at $lim %$( [ "$st" != - ] && echo ", resume at $st %")"; fi
+  echo "Behaviour  $(r charge_behaviour)"
+  sv=$(kv limit "$STATE/limit"); echo "Saved      ${sv:+$sv %}${sv:-nothing yet}  ($STATE/limit, applied at boot)"
+  if esp_find; then
+    F=$ESP/$REC
+    if [ -r "$F" ]; then
+      a=$(kv at "$F"); m=$(kv applied_macos "$F")
+      echo "Shared     $(kv limit "$F") %, set by $(kv by "$F") $(date -d "@${a:-0}" '+%F %R' 2>/dev/null)$( [ -n "$m" ] && echo ", macOS runs it as $m %")"
+    elif [ -e "$F" ] || [ ! -r "$ESP" ]; then echo "Shared     (run with sudo to read $F)"
+    else echo "Shared     no record yet ($F)"; fi
+  else echo "Shared     no ESP found (set ESP= in $CONF)"; fi
+  systemctl is-enabled -q tidemark.service 2>/dev/null && echo "Service    enabled" || echo "Service    not enabled (sudo systemctl enable --now tidemark.service tidemark-watch.path)"
+}
+
+boot() {
+  # The battery driver may load late: wait for it.
+  i=0; until find_battery; do i=$((i + 1)); [ $i -gt 60 ] && { say "no battery with a charge limit after 60 s"; exit 0; }; sleep 1; done
+  cur=$(r charge_control_end_threshold); local_v=$(kv limit "$STATE/limit")
+  valid "$local_v" || local_v=$cur                     # first boot with tidemark: keep what is set now
+  want=$local_v; why="Linux's saved value"
+  if esp_find && [ "$(kv by "$ESP/$REC")" = macos ]; then
+    m=$(kv limit "$ESP/$REC"); valid "$m" && { want=$m; why="macOS changed it last"; }
+  fi
+  valid "$want" || { say "nothing valid to apply (have '$want')"; exit 0; }
+  if apply "$want"; then
+    [ "$cur" = "$want" ] && say "limit $want % ($why)" || say "limit $cur -> $want % ($why)"
+  fi
+  store "$(r charge_control_end_threshold)"
+  publish "$(r charge_control_end_threshold)" 0
+}
+
+save() {
+  find_battery || exit 0
+  [ -f "$RUN/test.active" ] && exit 0
+  v=$(r charge_control_end_threshold); valid "$v" || exit 0
+  [ "$(kv limit "$STATE/limit")" = "$v" ] || { store "$v"; say "saved $v %"; }
+  publish "$v" 0
+}
+
+setlimit() {
+  need_root set; valid "$1" || die "the limit is 10-100 (100 = no limit)"
+  find_battery || die "no battery with a charge limit"
+  apply "$1" || exit 1
+  store "$1"; publish "$1" 1
+  [ "$1" = 100 ] && say "no limit: charges to 100 %" || say "stops charging at $1 %, resumes at $(r charge_control_start_threshold) %"
+}
+
+selftest() {
+  # 1. Round trip of the value. 2. On AC while charging: a limit below the current charge must stop the battery
+  # current within 90 s, which shows the firmware acts on the limit and does not only store it. The user's limit is
+  # restored on any exit, and nothing is shared with macOS meanwhile.
+  need_root test; find_battery || die "no battery with a charge limit"
+  old=$(r charge_control_end_threshold); mkdir -p "$RUN"; : > "$RUN/test.active"
+  trap 'echo "$old" > "$B/charge_control_end_threshold"; rm -f "$RUN/test.active"; esp_done' EXIT
+  trap 'exit 130' INT TERM HUP
+  echo 85 > "$B/charge_control_end_threshold"; a=$(r charge_control_end_threshold); s=$(r charge_control_start_threshold)
+  note="set 85 -> read $a (resume $s)"; ok=1; [ "$a" = 85 ] || ok=0
+  cap=$(r capacity); on=$( [ -n "$AC" ] && cat "$AC/online" 2>/dev/null); i0=$(r current_now)
+  if [ "$on" = 1 ] && [ "$i0" -gt 100000 ] 2>/dev/null && [ "$cap" -ge 11 ] 2>/dev/null; then
+    lim=$((cap - 1)); echo $lim > "$B/charge_control_end_threshold"; t=0; i1=$i0
+    say "on AC at $cap %, charging at $((i0 / 1000)) mA: limit $lim %, waiting up to 90 s for charging to stop"
+    while [ $t -lt 90 ] && [ "$i1" -gt 50000 ] 2>/dev/null; do sleep 5; t=$((t + 5)); i1=$(r current_now); done
+    note="$note; limit $lim at $cap %: battery current $((i0 / 1000)) -> $((i1 / 1000)) mA after ${t} s"
+    [ "$i1" -gt 50000 ] 2>/dev/null && ok=0; stop=1
+  else note="$note; stop check skipped (needs AC and charging above 100 mA)"; stop=0; fi
+  echo "$old" > "$B/charge_control_end_threshold"; back=$(r charge_control_end_threshold); note="$note; restored $old -> $back"
+  [ "$back" = "$old" ] || ok=0
+  if [ $ok = 1 ] && [ $stop = 1 ]; then echo "PASS: $note"
+  elif [ $ok = 1 ]; then echo "PARTIAL: $note"
+  else echo "FAIL: $note"; exit 1; fi
+}
+
+esp_info() {
+  u=$(esp_uuid)
+  echo "Booted ESP partition UUID: ${u:-unknown (no chosen/asahi,efi-system-partition in the device tree)}"
+  [ -n "$u" ] && echo "  for macOS: sh macos/install.sh --esp $(echo "$u" | tr 'a-f' 'A-F')"
+  if esp_find; then echo "ESP used: $ESP$( [ -n "$ESP_TMP" ] && echo ' (mounted just for this)')"; echo "Record:   $ESP/$REC"
+  else echo "ESP used: none found$( [ "$(id -u)" != 0 ] && echo ' (try with sudo)')"; fi
+}
+
+case "${1:-status}" in
+  status) status ;;
+  set) setlimit "${2:-}" ;;
+  off) setlimit 100 ;;
+  hold) need_root hold; find_battery || die "no battery"; echo inhibit-charge > "$B/charge_behaviour" && say "charging paused at $(r capacity) % (tidemark auto resumes)" ;;
+  auto) need_root auto; find_battery || die "no battery"; echo auto > "$B/charge_behaviour" && say "normal charging (limit $(r charge_control_end_threshold) %)" ;;
+  boot) need_root boot; boot ;;
+  save) need_root save; save ;;
+  test) selftest ;;
+  esp) esp_info ;;
+  version|--version) echo "tidemark $VERSION" ;;
+  -h|--help|help) sed -n '3,19p' "$0" | sed 's/^# \{0,1\}//' ;;
+  *) [ -n "${1##*[!0-9]*}" ] && setlimit "$1" || { sed -n '11,19p' "$0" | sed 's/^# \{0,1\}//'; exit 2; } ;;
+esac

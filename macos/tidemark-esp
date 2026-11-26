@@ -1,0 +1,85 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-or-later
+# tidemark root helper for macOS (LaunchDaemon org.tidemark.esp). macOS 27 mounts the FAT ESP through FSKit as the
+# calling user, and the internal disk's partitions are root-only, so a user agent cannot mount it. This helper does
+# only the ESP part; the user agent (tidemark-agent) does everything else.
+#   pull (at boot)     ESP aurora/charge-limit.txt -> /Library/Application Support/tidemark/esp/charge-limit.txt (0644)
+#   push (on change)   the user's outbox file -> ESP aurora/charge-limit.txt, then the copy is refreshed
+# The outbox is read only when it is a regular file (not a symlink) owned by the installing user, at most 256 bytes,
+# and every line is one of limit=10..100, by=linux|macos, at=<unix time>, applied_macos=80..100. Anything else is
+# rejected and logged. The ESP is mounted only for that moment, and unmounted again if it was not mounted before.
+#   tidemark-esp pull|push|run      (run = what launchd starts: push when the outbox exists, else one pull per boot)
+# Settings: /Library/Application Support/tidemark/esp.conf (ESP_UUID, OUTBOX, OWNER; written by the installer)
+# Log: /Library/Logs/tidemark-esp.log
+set -u
+PATH=/usr/bin:/bin:/usr/sbin:/sbin
+RD=/Library/Application\ Support/tidemark
+CONF=$RD/esp.conf; MIR=$RD/esp; LOG=/Library/Logs/tidemark-esp.log
+log() { echo "$(date '+%F %T') $*" >> "$LOG"; }
+kv() { sed -n "s/^$1=//p" "$CONF" 2>/dev/null | head -1; }
+[ "$(id -u)" = 0 ] || { echo "tidemark-esp runs as root (LaunchDaemon org.tidemark.esp)" >&2; exit 1; }
+UUID=$(kv ESP_UUID); OUTBOX=$(kv OUTBOX); OWNER=$(kv OWNER)
+[ -n "$UUID" ] && [ -n "$OUTBOX" ] && [ -n "$OWNER" ] || { log "!! $CONF incomplete"; exit 1; }
+mkdir -p "$MIR"; chmod 755 "$MIR"
+
+with_esp() {
+  DEV=""
+  for d in $(diskutil list internal | awk '/disk[0-9]+s[0-9]+$/ {print $NF}'); do
+    diskutil info "$d" | grep -qi "Partition UUID: *$UUID" && { DEV=$d; break; }
+  done
+  [ -n "$DEV" ] || { log "!! no partition $UUID"; return 1; }
+  MNT=$(diskutil info "$DEV" | awk -F': *' '/Mount Point/ {print $2}'); was=$MNT
+  if [ -z "$MNT" ]; then
+    diskutil mount "$DEV" >> "$LOG" 2>&1 || { log "!! cannot mount $DEV"; return 1; }
+    MNT=$(diskutil info "$DEV" | awk -F': *' '/Mount Point/ {print $2}')
+  fi
+  [ -n "$MNT" ] && [ -d "$MNT" ] || { log "!! $DEV has no mount point"; return 1; }
+  "$@"; rc=$?
+  sync; [ -z "$was" ] && { diskutil unmount "$DEV" >/dev/null 2>&1 || diskutil unmount force "$DEV" >/dev/null 2>&1; }
+  return $rc
+}
+
+mirror() {  # ESP record -> local copy (no record on the ESP removes the copy)
+  if [ -f "$MNT/aurora/charge-limit.txt" ]; then
+    head -c 256 "$MNT/aurora/charge-limit.txt" > "$MIR/.charge-limit.txt.tmp" && chmod 644 "$MIR/.charge-limit.txt.tmp" &&
+      mv -f "$MIR/.charge-limit.txt.tmp" "$MIR/charge-limit.txt"
+  else
+    rm -f "$MIR/charge-limit.txt"
+  fi
+  date +%s > "$MIR/pulled-at"; chmod 644 "$MIR/pulled-at"
+}
+
+valid() {  # $1 = file: strict record check
+  awk '
+    /^limit=[0-9]+$/         { v = substr($0, 7) + 0; if (v < 10 || v > 100) bad = 1; nl++; next }
+    /^by=(linux|macos)$/     { nb++; next }
+    /^at=[0-9]+$/            { if (length($0) > 15) bad = 1; na++; next }
+    /^applied_macos=[0-9]+$/ { v = substr($0, 15) + 0; if (v < 80 || v > 100) bad = 1; next }
+    { bad = 1 }
+    END { exit (bad || nl != 1 || nb != 1 || na != 1) }' "$1"
+}
+
+push_esp() {
+  mkdir -p "$MNT/aurora" && cp "$T" "$MNT/aurora/charge-limit.txt.tmp" && mv -f "$MNT/aurora/charge-limit.txt.tmp" "$MNT/aurora/charge-limit.txt" &&
+    mirror
+}
+
+push() {
+  if [ -L "$OUTBOX" ] || [ ! -f "$OUTBOX" ]; then log "!! outbox is not a regular file, ignored"; rm -f "$OUTBOX"; return 1; fi
+  if [ "$(stat -f %u "$OUTBOX")" != "$OWNER" ]; then log "!! outbox not owned by uid $OWNER, ignored"; rm -f "$OUTBOX"; return 1; fi
+  T=$(mktemp /private/tmp/tidemark-esp.XXXXXX); head -c 257 "$OUTBOX" > "$T"; rm -f "$OUTBOX"
+  if [ "$(wc -c < "$T")" -gt 256 ] || ! valid "$T"; then log "!! outbox rejected (not a valid record; content not logged)"; rm -f "$T"; return 1; fi
+  if with_esp push_esp; then log "ESP <- $(tr '\n' ' ' < "$T")"; rc=0; else log "!! could not write the ESP"; rc=1; fi
+  rm -f "$T"; return $rc
+}
+
+case "${1:-run}" in
+  pull) with_esp mirror && log "pulled: $(tr '\n' ' ' < "$MIR/charge-limit.txt" 2>/dev/null || echo 'no record')" ;;
+  push) push ;;
+  run) if [ -e "$OUTBOX" ] || [ -L "$OUTBOX" ]; then push; else
+         bt=$(sysctl -n kern.boottime | sed 's/^{ sec = \([0-9]*\),.*/\1/')
+         [ "$(cat "$MIR/boot" 2>/dev/null)" = "$bt" ] && [ -f "$MIR/pulled-at" ] && exit 0
+         with_esp mirror && { echo "$bt" > "$MIR/boot"; log "boot pull: $(tr '\n' ' ' < "$MIR/charge-limit.txt" 2>/dev/null || echo 'no record')"; }
+       fi ;;
+  *) sed -n '3,13p' "$0" | sed 's/^# \{0,1\}//'; exit 2 ;;
+esac
