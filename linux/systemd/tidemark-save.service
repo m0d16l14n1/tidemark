@@ -1,5 +1,5 @@
 [Unit]
-Description=tidemark: save the battery charge limit and share it with macOS
+Description=tidemark: save the battery charge limit and share it with the other systems
 Documentation=https://github.com/m0d16l14n1/tidemark
 After=tidemark.service
 

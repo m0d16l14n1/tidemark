@@ -1,24 +1,24 @@
 #!/bin/sh
 # SPDX-License-Identifier: GPL-2.0-or-later
-# tidemark: one battery charge limit for macOS and Linux on Apple silicon Macs.
+# tidemark: one battery charge limit for macOS, Linux and Windows on Apple silicon Macs.
 #
 # The kernel's macsmc-power driver exposes the SMC charge limit as
-# /sys/class/power_supply/<battery>/charge_control_end_threshold. macOS drives the same SMC setting. Each OS
-# re-applies its own saved value at boot, so tidemark keeps a small shared record on the EFI system partition (ESP)
-# that both systems can reach:
-#   <ESP>/aurora/charge-limit.txt   limit=<10-100, 100 = no limit>  by=<linux|macos>  at=<unix time>  [applied_macos=N]
+# /sys/class/power_supply/<battery>/charge_control_end_threshold. macOS and Windows (Glass drivers) drive the same
+# SMC setting. Each OS re-applies its own saved value at boot, so tidemark keeps a small shared record on the EFI
+# system partition (ESP) that all of them can reach:
+#   <ESP>/aurora/charge-limit.txt   limit=<10-100, 100 = no limit>  by=<linux|macos|windows>  at=<unix time>  [applied_macos=N]
 #
 # Usage (status needs no root; everything that changes something does):
 #   tidemark                    status: battery, limit, saved value, shared record
-#   tidemark set 80             stop charging at 80 % (charging resumes at 75 %); also saved and shared with macOS
-#   tidemark off                no limit (charge to 100 %), shared with macOS too
+#   tidemark set 80             stop charging at 80 % (charging resumes at 75 %); also saved and shared with macOS and Windows
+#   tidemark off                no limit (charge to 100 %), shared too
 #   tidemark hold | auto        pause charging now and keep the current level | normal charging again (limit kept)
 #   tidemark test               check that the firmware really stops charging at the limit (on AC, while charging)
 #   tidemark esp                which ESP is used, and the partition UUID the macOS installer needs
 #   tidemark boot | save        what the systemd units run (apply the right limit at boot | save + share a change)
 #   tidemark version
 set -u
-VERSION=1.0.0
+VERSION=1.1.0
 SYS=${TIDEMARK_SYSFS:-/sys}
 DT=${TIDEMARK_DT:-/proc/device-tree}
 STATE=${TIDEMARK_STATE:-/var/lib/tidemark}
@@ -86,8 +86,10 @@ publish() {
   F=$ESP/$REC
   [ "$(kv limit "$F")" = "$1" ] && return 0
   [ "$1" = 100 ] && [ ! -f "$F" ] && [ "${2:-0}" != 1 ] && return 0
-  mkdir -p "$ESP/aurora" && printf 'limit=%s\nby=linux\nat=%s\n' "$1" "$(date +%s)" > "$F.tmp" && mv -f "$F.tmp" "$F" && sync &&
-    say "shared with macOS: limit $1 % ($F)" || say "could not write $F"
+  # Newer than the last record even when that one came from a system whose clock was ahead: the others go by it.
+  t=$(date +%s); o=$(kv at "$F"); case "$o" in ''|*[!0-9]*) ;; *) [ "${#o}" -le 12 ] && [ "$o" -ge "$t" ] && t=$((o + 1)) ;; esac
+  mkdir -p "$ESP/aurora" && printf 'limit=%s\nby=linux\nat=%s\n' "$1" "$t" > "$F.tmp" && mv -f "$F.tmp" "$F" && sync &&
+    say "shared with macOS and Windows: limit $1 % ($F)" || say "could not write $F"
 }
 
 apply() {  # $1 = limit -> sysfs, read back
@@ -122,8 +124,9 @@ boot() {
   cur=$(r charge_control_end_threshold); local_v=$(kv limit "$STATE/limit")
   valid "$local_v" || local_v=$cur                     # first boot with tidemark: keep what is set now
   want=$local_v; why="Linux's saved value"
-  if esp_find && [ "$(kv by "$ESP/$REC")" = macos ]; then
-    m=$(kv limit "$ESP/$REC"); valid "$m" && { want=$m; why="macOS changed it last"; }
+  if esp_find; then
+    case "$(kv by "$ESP/$REC")" in macos) other=macOS ;; windows) other=Windows ;; *) other="" ;; esac
+    m=$(kv limit "$ESP/$REC"); [ -n "$other" ] && valid "$m" && { want=$m; why="$other changed it last"; }
   fi
   valid "$want" || { say "nothing valid to apply (have '$want')"; exit 0; }
   if apply "$want"; then
@@ -152,7 +155,7 @@ setlimit() {
 selftest() {
   # 1. Round trip of the value. 2. On AC while charging: a limit below the current charge must stop the battery
   # current within 90 s, which shows the firmware acts on the limit and does not only store it. The user's limit is
-  # restored on any exit, and nothing is shared with macOS meanwhile.
+  # restored on any exit, and nothing is shared with the other systems meanwhile.
   need_root test; find_battery || die "no battery with a charge limit"
   old=$(r charge_control_end_threshold); mkdir -p "$RUN"; : > "$RUN/test.active"
   trap 'echo "$old" > "$B/charge_control_end_threshold"; rm -f "$RUN/test.active"; esp_done' EXIT

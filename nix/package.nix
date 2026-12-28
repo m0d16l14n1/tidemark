@@ -2,7 +2,7 @@
 
 stdenvNoCC.mkDerivation {
   pname = "tidemark";
-  version = "1.0.0";
+  version = "1.1.0";
   src = lib.cleanSource ../.;
   nativeBuildInputs = [ makeWrapper ];
   dontBuild = true;
@@ -13,7 +13,7 @@ stdenvNoCC.mkDerivation {
     runHook postInstall
   '';
   meta = {
-    description = "One battery charge limit for macOS and Linux on Apple silicon Macs";
+    description = "One battery charge limit for macOS, Linux and Windows on Apple silicon Macs";
     homepage = "https://github.com/m0d16l14n1/tidemark";
     license = lib.licenses.gpl2Plus;
     platforms = [ "aarch64-linux" ];
