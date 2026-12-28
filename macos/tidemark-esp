@@ -6,7 +6,7 @@
 #   pull (at boot)     ESP aurora/charge-limit.txt -> /Library/Application Support/tidemark/esp/charge-limit.txt (0644)
 #   push (on change)   the user's outbox file -> ESP aurora/charge-limit.txt, then the copy is refreshed
 # The outbox is read only when it is a regular file (not a symlink) owned by the installing user, at most 256 bytes,
-# and every line is one of limit=10..100, by=linux|macos, at=<unix time>, applied_macos=80..100. Anything else is
+# and every line is one of limit=10..100, by=linux|macos|windows, at=<unix time>, applied_macos=80..100. Anything else is
 # rejected and logged. The ESP is mounted only for that moment, and unmounted again if it was not mounted before.
 #   tidemark-esp pull|push|run      (run = what launchd starts: push when the outbox exists, else one pull per boot)
 # Settings: /Library/Application Support/tidemark/esp.conf (ESP_UUID, OUTBOX, OWNER; written by the installer)
@@ -52,7 +52,7 @@ mirror() {  # ESP record -> local copy (no record on the ESP removes the copy)
 valid() {  # $1 = file: strict record check
   awk '
     /^limit=[0-9]+$/         { v = substr($0, 7) + 0; if (v < 10 || v > 100) bad = 1; nl++; next }
-    /^by=(linux|macos)$/     { nb++; next }
+    /^by=(linux|macos|windows)$/ { nb++; next }
     /^at=[0-9]+$/            { if (length($0) > 15) bad = 1; na++; next }
     /^applied_macos=[0-9]+$/ { v = substr($0, 15) + 0; if (v < 80 || v > 100) bad = 1; next }
     { bad = 1 }

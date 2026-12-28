@@ -1,5 +1,6 @@
 #!/bin/sh
-# tidemark Linux logic on a fake sysfs and a fake ESP (no root, nothing on the machine is touched).
+# tidemark's Linux and macOS logic on a fake sysfs, a fake ESP and a fake macOS setting, and the Windows side's record
+# and decisions (no root, nothing on the machine is touched).
 #   sh tests/run.sh
 set -u
 HERE=$(cd "$(dirname "$0")/.." && pwd); T=$(mktemp -d); trap 'rm -rf "$T"' EXIT
@@ -86,6 +87,72 @@ check "install.sh DESTDIR: files" [ -x "$D/usr/local/bin/tidemark" ] && [ -f "$D
 check "install.sh DESTDIR: placeholders filled" sh -c "! grep -q @ '$D'/etc/systemd/system/tidemark*"
 DESTDIR=$D sh "$HERE/install.sh" uninstall --purge >/dev/null 2>&1
 check "uninstall --purge removes them" [ ! -e "$D/usr/local/bin/tidemark" ] && [ ! -e "$D/etc/systemd/system/tidemark.service" ] && [ ! -e "$D/etc/tidemark.conf" ]
+
+# 13. Windows changed it last: the same as with macOS
+reset 100; state 80; rec limit=65 by=windows at=2000000000
+out=$(sh "$TM" boot)
+check "by=windows 65 wins at boot" [ "$(sysv)" = 65 ] && [ "$(kv limit "$T/state/limit")" = 65 ]
+check "says that it was Windows" sh -c 'printf "%s" "$1" | grep -q "Windows changed it last"' _ "$out"
+check "record stays Windows'" [ "$(kv by "$REC")" = windows ] && [ "$(kv at "$REC")" = 2000000000 ]
+sh "$TM" set 75 >/dev/null
+check "Linux' next record is newer than Windows', whose clock was ahead" [ "$(kv by "$REC")" = linux ] && [ "$(kv at "$REC")" = 2000000001 ]
+reset 100; state 80; rec limit=65 by=beos at=5; sh "$TM" boot >/dev/null
+check "a system nobody knows is not followed" [ "$(sysv)" = 80 ]
+printf 'limit=65\r\nby=windows\r\nat=7\r\n' > "$REC"; echo 100 > "$B/charge_control_end_threshold"; sh "$TM" boot >/dev/null
+check "a record with Windows line ends (an editor) is not misread" [ "$(sysv)" = 80 ]
+
+# 14. macOS' agent, with a fake macOS setting
+MAC=$T/mac; mkdir -p "$MAC/mirror"
+cat > "$MAC/mcl" <<'X'
+#!/bin/sh
+F=$(dirname "$0")/limit
+[ "$1" = set ] && { echo "$2" > "$F"; echo "set $2" >> "$F.log"; }
+echo "limit=$(cat "$F") enabled=1"
+X
+chmod +x "$MAC/mcl"
+agent() {  # $1 = mode; runs it and then does the root helper's part (outbox -> ESP -> mirror)
+  HOME=$MAC TIDEMARK_MCL=$MAC/mcl TIDEMARK_MIRROR_DIR=$MAC/mirror TIDEMARK_OUTBOX=$MAC/outbox TIDEMARK_BOOTTIME=1000 \
+    sh "$HERE/macos/tidemark-agent" "$1" >/dev/null 2>&1
+  [ -f "$MAC/outbox" ] && mv "$MAC/outbox" "$MREC"; return 0
+}
+MREC=$MAC/mirror/charge-limit.txt; ST="$MAC/Library/Application Support/tidemark/state"
+macos() {  # $1 = macOS' limit, $2/$3 = last synced limit and time, rest = the record
+  echo "$1" > "$MAC/limit"; echo 2000 > "$MAC/mirror/pulled-at"; mkdir -p "$(dirname "$ST")"
+  printf 'limit=%s\nat=%s\n' "$2" "$3" > "$ST"; shift 3; printf '%s\n' "$@" > "$MREC"
+}
+mlim() { cat "$MAC/limit"; }
+macos 90 90 100 limit=80 by=windows at=101; agent login
+check "macOS follows Windows" [ "$(mlim)" = 80 ] && [ "$(kv by "$MREC")" = windows ] && [ "$(kv applied_macos "$MREC")" = 80 ]
+macos 90 90 100 limit=85 by=linux at=101; agent login
+check "macOS follows Linux" [ "$(mlim)" = 85 ] && [ "$(kv by "$MREC")" = linux ]
+macos 90 90 100 limit=62 by=windows at=101; agent login
+check "macOS runs Windows' 62 as 80, the record keeps 62" [ "$(mlim)" = 80 ] && [ "$(kv limit "$MREC")" = 62 ] && [ "$(kv applied_macos "$MREC")" = 80 ]
+agent login
+check "macOS' second start does not turn 62 into 80" [ "$(kv limit "$MREC")" = 62 ] && [ "$(kv by "$MREC")" = windows ]
+macos 90 90 100 limit=80 by=windows at=100; agent login
+check "a record macOS has seen already is not taken again" [ "$(mlim)" = 90 ] && [ "$(kv by "$MREC")" = macos ] && [ "$(kv limit "$MREC")" = 90 ]
+macos 90 90 100 limit=90 by=macos at=500; agent login
+check "macOS remembers the record's time, not its own" [ "$(kv at "$ST")" = 500 ]
+macos 95 90 100 limit=90 by=windows at=3000000000; agent tick
+check "a change in macOS is newer than a record from a clock that was ahead" [ "$(kv by "$MREC")" = macos ] && [ "$(kv limit "$MREC")" = 95 ] &&
+  [ "$(kv at "$MREC")" = 3000000001 ] && [ "$(kv at "$ST")" = 3000000001 ]
+macos 90 90 100 limit=80 by=beos at=101; agent login
+check "macOS does not follow a system nobody knows" [ "$(mlim)" = 90 ]
+
+# 15. The root helper on macOS takes the records of all three systems and nothing else
+sed -n '/^valid() {/,/^}/p' "$HERE/macos/tidemark-esp" > "$T/valid.sh"; . "$T/valid.sh"
+ok_rec() { printf '%s\n' "$@" > "$T/v"; valid "$T/v"; }
+check "helper: linux, macos, windows" eval 'ok_rec limit=80 by=linux at=1 && ok_rec limit=80 by=macos at=1 && ok_rec limit=80 by=windows at=1 applied_macos=80'
+check "helper: refuses the rest" eval '! ok_rec limit=80 by=windows95 at=1 && ! ok_rec limit=8 by=windows at=1 && ! ok_rec limit=80 by=windows at=1 x=1'
+
+# 16. Windows: record and decisions, and one version for all
+if command -v "${CC:-cc}" >/dev/null 2>&1; then
+  "${CC:-cc}" -std=c11 -Wall -Wextra -Werror -o "$T/test_record" "$HERE/tests/test_record.c" && "$T/test_record" > "$T/record.txt"; rc=$?
+  check "Windows: record and decisions ($(tail -n 1 "$T/record.txt" 2>/dev/null))" [ $rc = 0 ]; grep FAIL "$T/record.txt"
+else echo "--   Windows: record and decisions not checked (no C compiler)"; fi
+ver=$(sed -n 's/^VERSION=//p' "$TM")
+check "one version everywhere ($ver)" grep -q "TIDEMARK_VERSION \"$ver\"" "$HERE/windows/version.h"
+check "one version everywhere (nix)" grep -q "version = \"$ver\"" "$HERE/nix/package.nix"
 
 echo "== $pass passed, $fail failed"
 [ $fail = 0 ]

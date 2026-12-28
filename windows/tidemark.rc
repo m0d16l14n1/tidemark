@@ -1,0 +1,39 @@
+/* SPDX-License-Identifier: GPL-2.0-or-later */
+#include <windows.h>
+#include "resource.h"
+#include "version.h"
+
+IDI_APP ICON "app.ico"
+#ifdef TRAY
+IDI_WHITE ICON "white.ico"
+IDI_BLACK ICON "black.ico"
+#endif
+
+CREATEPROCESS_MANIFEST_RESOURCE_ID RT_MANIFEST "tidemark.manifest"
+
+VS_VERSION_INFO VERSIONINFO
+FILEVERSION TIDEMARK_VERSION_COMMAS
+PRODUCTVERSION TIDEMARK_VERSION_COMMAS
+FILEOS VOS_NT_WINDOWS32
+FILETYPE VFT_APP
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "040904B0"
+        BEGIN
+#ifdef TRAY
+            VALUE "FileDescription", "tidemark (battery charge limit)"
+#else
+            VALUE "FileDescription", "tidemark command line and service"
+#endif
+            VALUE "FileVersion", TIDEMARK_VERSION
+            VALUE "LegalCopyright", "GPL-2.0-or-later"
+            VALUE "ProductName", "tidemark"
+            VALUE "ProductVersion", TIDEMARK_VERSION
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x0409, 1200
+    END
+END

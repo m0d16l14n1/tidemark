@@ -1,5 +1,5 @@
 {
-  description = "tidemark: one battery charge limit for macOS and Linux on Apple silicon Macs";
+  description = "tidemark: one battery charge limit for macOS, Linux and Windows on Apple silicon Macs";
 
   inputs.nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
 

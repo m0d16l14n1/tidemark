@@ -32,7 +32,7 @@ in
     '';
 
     systemd.services.tidemark = {
-      description = "tidemark: apply the battery charge limit shared with macOS";
+      description = "tidemark: apply the battery charge limit shared with macOS and Windows";
       after = [ "local-fs.target" "systemd-udevd.service" ];
       wantedBy = [ "multi-user.target" ];
       serviceConfig = {
@@ -45,7 +45,7 @@ in
     };
 
     systemd.services.tidemark-save = {
-      description = "tidemark: save the battery charge limit and share it with macOS";
+      description = "tidemark: save the battery charge limit and share it with the other systems";
       after = [ "tidemark.service" ];
       serviceConfig = {
         Type = "oneshot";
